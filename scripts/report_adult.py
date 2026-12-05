@@ -10,7 +10,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-from scripts.benchmark_adult import METHODS, SEEDS
+from scripts.benchmark_adult import METHODS, QUADRATIC_SWEEP, SEEDS, method_label
 
 LABELS = {"quadratic": "Quadratic SISA", "logcosh": "Log-cosh", "pseudohuber": "Pseudo-Huber"}
 STYLES = {"quadratic": ("#344050", "-"), "logcosh": ("#007c83", "--"),
@@ -18,11 +18,14 @@ STYLES = {"quadratic": ("#344050", "-"), "logcosh": ("#007c83", "--"),
 PUBLISHED_SISA = 82.21
 SISA_SOURCE_YEAR = 2026
 ACCURACY_THRESHOLD = 80
+SUSTAINED_ROUNDS = 10
+FINAL_ROUND = 500
+SWEEP_METHODS = tuple(method_label("quadratic", scale) for scale in QUADRATIC_SWEEP)
 PNG_OPTIONS = {"dpi": 600, "metadata": {"Software": None}}
 
 
-def read_benchmark(path):
-    runs = {(method, seed): {} for method in METHODS for seed in SEEDS}
+def read_benchmark(path, methods=METHODS):
+    runs = {(method, seed): {} for method in methods for seed in SEEDS}
     with path.open(newline="") as stream:
         for row in csv.DictReader(stream):
             run = runs[row["method"], int(row["seed"])]
@@ -30,8 +33,8 @@ def read_benchmark(path):
             if round_index in run:
                 raise ValueError(f"Duplicate observation for {row['method']}, {row['seed']}, {round_index}")
             run[round_index] = row
-    if any(set(run) != set(range(501)) for run in runs.values()):
-        raise ValueError("Expected rounds 0–500 for all 15 runs")
+    if any(set(run) != set(range(FINAL_ROUND + 1)) for run in runs.values()):
+        raise ValueError(f"{path}: expected rounds 0–{FINAL_ROUND} for all {len(runs)} runs")
     return runs
 
 
@@ -90,56 +93,79 @@ def save_figures(runs, output):
     plt.close(figure)
 
 
-def write_metrics(runs, path):
-    loss_metrics = (("Test cross-entropy", "test_loss", 1, 3),
-                    ("Training objective $J$", "train_objective", 1, 3),
-                    ("Primal residual $10^3 R$", "residual", 1000, 2),
-                    ("Mirror residual $10^3 M$", "mirror_residual", 1000, 2),
-                    (r"Relative primal gap (\%)", "relative_residual", 100, 3))
-    final = {method: 100 * observations(runs, method, "test_accuracy", [500]).ravel()
-             for method in METHODS}
-    trajectories = {method: 100 * observations(runs, method, "test_accuracy", range(1, 501))
-                    for method in METHODS}
+def crossing_rounds(accuracy, consecutive):
+    """Return one-based starts of the first qualifying streak, censored at the budget."""
+    crossings = []
+    for trajectory in accuracy:
+        streak = 0
+        start = len(trajectory) + 1
+        for round_index, score in enumerate(trajectory, start=1):
+            streak = streak + 1 if score >= ACCURACY_THRESHOLD else 0
+            if streak == consecutive:
+                start = round_index - consecutive + 1
+                break
+        crossings.append(start)
+    return crossings
 
-    def formatted(values, decimals):
-        return "$" + f"{values.mean():.{decimals}f}\\pm{values.std(ddof=1):.{decimals}f}$"
+
+def mean_sd(values, decimals):
+    return "$" + f"{values.mean():.{decimals}f}\\pm{values.std(ddof=1):.{decimals}f}$"
+
+
+def format_round(index):
+    return str(int(index)) if index <= FINAL_ROUND else "NR"
+
+
+def write_crossings(runs, macros):
+    methods = (METHODS[0], *SWEEP_METHODS, *METHODS[1:])
+    labels = dict(LABELS)
+    for method, scale in zip(SWEEP_METHODS, QUADRATIC_SWEEP):
+        labels[method] = rf"Quadratic ($\times {scale:g}$)"
+    medians = {}
+    rows = []
+    for method in methods:
+        trajectory = 100 * observations(runs, method, "test_accuracy", range(1, FINAL_ROUND + 1))
+        first = crossing_rounds(trajectory, 1)
+        sustained = crossing_rounds(trajectory, SUSTAINED_ROUNDS)
+        medians[method] = format_round(np.median(sustained))
+        timing = [", ".join(map(format_round, first)), format_round(np.median(first)),
+                  ", ".join(map(format_round, sustained)), medians[method]]
+        final = [mean_sd(scale * observations(runs, method, metric, [FINAL_ROUND]).ravel(), 2)
+                 for metric, scale in (("test_accuracy", 100), ("test_f1", 100), ("residual", 1000))]
+        rows.append(" & ".join([labels[method], *timing, *final]) + r" \\")
+    macros["CrossingRows"] = "\n" + "\n".join(rows) + "\n"
+    macros["Threshold"] = str(ACCURACY_THRESHOLD)
+    macros["StreakLength"] = str(SUSTAINED_ROUNDS)
+    for name, method in (("QuadSustained", "quadratic"), ("LogSustained", "logcosh"),
+                         ("HuberSustained", "pseudohuber"), ("MidStepSustained", SWEEP_METHODS[1]),
+                         ("DoubleStepSustained", SWEEP_METHODS[2])):
+        macros[name] = medians[method]
+
+
+def write_metrics(runs, path):
+    final = {method: 100 * observations(runs, method, "test_accuracy", [FINAL_ROUND]).ravel()
+             for method in METHODS}
 
     macros = {}
     accuracy_rows = []
     for method, prefix in zip(METHODS, ("Quad", "Log", "Huber")):
         macros[f"{prefix}Final"] = f"{final[method].mean():.2f}"
         tested = ("train_accuracy", "test_accuracy", "test_f1", "test_macro_f1")
-        scores = [formatted(100 * observations(runs, method, metric, [500]).ravel(), 2)
+        scores = [mean_sd(100 * observations(runs, method, metric, [FINAL_ROUND]).ravel(), 2)
                   for metric in tested]
         label = LABELS[method]
         if method != "quadratic":
             label = r"\textbf{" + label + "}"
             scores = [r"{\boldmath " + score + "}" for score in scores]
         accuracy_rows.append(" & ".join([label, *scores]) + r" \\")
-    loss_rows = []
-    for label, metric, scale, decimals in loss_metrics:
-        values = [formatted(scale * observations(runs, method, metric, [500]).ravel(), decimals)
-                  for method in METHODS]
-        loss_rows.append(" & ".join([label, *values]) + r" \\")
     macros["AccuracyRows"] = "\n" + "\n".join(accuracy_rows) + "\n"
-    macros["LossRows"] = "\n" + "\n".join(loss_rows) + "\n"
     log_delta = final["logcosh"] - final["quadratic"]
     huber_delta = final["pseudohuber"] - final["quadratic"]
     macros["LogDelta"] = f"{log_delta.mean():+.2f}"
     macros["HuberDelta"] = f"{huber_delta.mean():+.2f}"
-    first_crossing = {}
-    for method, values in trajectories.items():
-        reached = values >= ACCURACY_THRESHOLD
-        first_crossing[method] = np.where(reached.any(axis=1), reached.argmax(axis=1) + 1, 501)
-
-    def format_round(index):
-        return str(int(index)) if index <= 500 else r"\(>500\)"
-
-    macros["Threshold"] = str(ACCURACY_THRESHOLD)
-    macros["ThresholdMedians"] = ", ".join(format_round(np.median(rounds))
-                                          for rounds in first_crossing.values())
-    primal = {method: observations(runs, method, "residual", [500]).mean() for method in METHODS}
-    mirror = {method: observations(runs, method, "mirror_residual", [500]).mean() for method in METHODS}
+    write_crossings(runs, macros)
+    primal = {method: observations(runs, method, "residual", [FINAL_ROUND]).mean() for method in METHODS}
+    mirror = {method: observations(runs, method, "mirror_residual", [FINAL_ROUND]).mean() for method in METHODS}
     for method, prefix in (("logcosh", "Log"), ("pseudohuber", "Huber")):
         macros[f"{prefix}GeometryRatio"] = f"{primal[method] / mirror[method]:.2f}"
         macros[f"{prefix}MirrorRatio"] = f"{mirror[method] / mirror['quadratic']:.1f}"
@@ -160,12 +186,14 @@ def write_metrics(runs, path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=Path("results/benchmark/adult.csv"))
+    parser.add_argument("--ablation", type=Path, default=Path("results/benchmark/adult-quadratic-sweep.csv"))
     parser.add_argument("--output", type=Path, default=Path("paper/generated"))
     args = parser.parse_args()
     runs = read_benchmark(args.input)
+    sweep = read_benchmark(args.ablation, SWEEP_METHODS)
     args.output.mkdir(parents=True, exist_ok=True)
     save_figures(runs, args.output)
-    write_metrics(runs, args.output / "metrics.tex")
+    write_metrics({**runs, **sweep}, args.output / "metrics.tex")
 
 
 if __name__ == "__main__":

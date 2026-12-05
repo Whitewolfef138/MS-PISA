@@ -7,6 +7,7 @@ import torch
 from bregman_admm.adult import accumulated_gradient, evaluate, make_model, shuffled_indices
 from bregman_admm.geometry import Geometry
 from bregman_admm.mirror import Consensus
+from scripts.report_adult import crossing_rounds
 
 
 class ConsensusTest(unittest.TestCase):
@@ -63,8 +64,28 @@ class ConsensusTest(unittest.TestCase):
             rhs = (self.weights[:, None] * (2 * state.multipliers - previous)).sum(0)
             torch.testing.assert_close(lhs, rhs, rtol=1e-12, atol=1e-12)
 
+    def test_scaled_quadratic_matches_rescaled_coefficients(self):
+        scale, sigma, ridge = 1.5, 20.0, 0.4
+        scaled = Consensus(self.initial, self.weights,
+                           Geometry("quadratic", quadratic_step_scale=scale), sigma, ridge)
+        reference = Consensus(self.initial, self.weights, Geometry("quadratic"), sigma / scale, ridge)
+        torch.testing.assert_close(scaled.model_vector, reference.model_vector)
+        for _ in range(3):
+            gradients = torch.randn(3, 11, dtype=self.dtype)
+            metric = torch.rand(3, 11, dtype=self.dtype)
+            actual = scaled.advance(gradients, metric, sigma)
+            expected = reference.advance(gradients, metric / scale, sigma / scale)
+            self.assertAlmostEqual(actual, expected, places=14)
+            torch.testing.assert_close(scaled.model_vector, reference.model_vector)
+            torch.testing.assert_close(scaled.multipliers, reference.multipliers)
+
 
 class BenchmarkBatchTest(unittest.TestCase):
+    def test_crossings_use_streak_start_and_censor_incomplete_streaks(self):
+        trajectories = [[81] + [79] + [80] * 10, [79] * 3 + [80] * 9]
+        self.assertEqual(crossing_rounds(trajectories, 1), [1, 4])
+        self.assertEqual(crossing_rounds(trajectories, 10), [3, 13])
+
     def test_adult_f1_uses_positive_class_and_macro_average(self):
         logits = torch.tensor([[0., 1.], [0., 1.], [1., 0.], [1., 0.]])
         labels = torch.tensor([1, 0, 0, 0])
